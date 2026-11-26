@@ -45,8 +45,21 @@ services:
       TOO_LARGE_STATUS_CODE: "${TOO_LARGE_STATUS_CODE:-413}"
       INFERENCE_DELAY_MS: "${INFERENCE_DELAY_MS:-0}"
       MODEL_PATH: "models/anomaly_model.onnx"
-      OMP_NUM_THREADS: "1"
+      # ---- versioned models for the switch-by-version endpoint ----
+      MODEL_DIR: "/app/models"
+      MODELS_DIR: "/app/models"
+      MODEL_V1_PATH: "models/anomaly_model.onnx"
+      MODEL_V2_PATH: "${MODEL_V2_PATH:-models/model_v2.onnx}"
+      # Optional JSON mapping / file path / k=v;... supplied from the host env.
+      MODEL_REGISTRY: "${MODEL_REGISTRY:-}"
+      MODEL_VERSIONS: "${MODEL_VERSIONS:-}"
+      MODEL_PATHS: "${MODEL_PATHS:-}"
       ORT_INTRA_OP_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+    volumes:
+      # Drop additional pre-configured <version>.onnx files into ./models and
+      # call POST /models/switch {"version": "<version>"} without rebuilding.
+      - ./models:/app/models:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
       interval: 5s

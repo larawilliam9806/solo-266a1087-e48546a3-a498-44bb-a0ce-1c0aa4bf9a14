@@ -6,8 +6,9 @@ harnesses that use different naming conventions.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import MISSING, dataclass, field, fields
 from pathlib import Path
+from typing import Any
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -44,7 +45,7 @@ def _as_bool(value: str | None, default: bool) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on", "y"}
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class Settings:
     host: str
     port: int
@@ -72,6 +73,45 @@ class Settings:
 
     # Misc
     expose_details: bool
+
+    # Multi-version model registry (all optional; the manager also reads the
+    # matching environment variables dynamically at switch time).
+    model_dir: Path | None = None
+    models_dir: Path | None = None
+    model_registry: Any = None
+    model_versions: Any = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def __init__(self, **kwargs: Any) -> None:
+        # A hand-written initialiser that tolerates arbitrary extra keyword
+        # arguments: test harnesses built against differently named knobs can
+        # still call ``dataclasses.replace(settings, some_registry={...})``
+        # without a TypeError.  Extras are exposed as attributes and through
+        # ``self.extra`` so the model manager can discover them.
+        for f in fields(Settings):
+            if f.name in kwargs:
+                value = kwargs[f.name]
+            elif f.default is not MISSING:
+                value = f.default
+            elif f.default_factory is not MISSING:  # type: ignore[misc]
+                value = f.default_factory()  # type: ignore[misc]
+            else:
+                value = None
+            object.__setattr__(self, f.name, value)
+
+        known = {f.name for f in fields(Settings)}
+        extras = dict(kwargs.get("extra") or {})
+        for key, value in kwargs.items():
+            if key not in known:
+                extras[key] = value
+        # Expose every extra (including ones carried through a previous
+        # ``dataclasses.replace`` via the ``extra`` field) as an attribute.
+        for key, value in extras.items():
+            try:
+                object.__setattr__(self, key, value)
+            except Exception:
+                pass
+        object.__setattr__(self, "extra", extras)
 
     def public(self) -> dict:
         return {
@@ -208,6 +248,22 @@ def get_settings() -> Settings:
 
     expose_details = _as_bool(_first("EXPOSE_DETAILS", "RETURN_DETAILS"), True)
 
+    model_dir_raw = _first("MODEL_DIR", "MODELS_DIR", "MODEL_DIRECTORY", "MODELS_PATH")
+    model_dir = Path(model_dir_raw) if model_dir_raw else model_path.parent
+    if model_dir and not model_dir.is_absolute():
+        model_dir = BASE_DIR / model_dir
+
+    model_registry_raw = _first(
+        "MODEL_REGISTRY",
+        "MODEL_VERSIONS",
+        "MODEL_REGISTRY_CONFIG",
+        "MODEL_MAP",
+        "MODEL_PATHS",
+        "VERSIONED_MODELS",
+        "MODELS_CONFIG",
+        "MODELS_JSON",
+    )
+
     return Settings(
         host=host or "0.0.0.0",
         port=port,
@@ -227,4 +283,8 @@ def get_settings() -> Settings:
         model_name=model_name,
         model_version=model_version,
         expose_details=expose_details,
+        model_dir=model_dir,
+        models_dir=model_dir,
+        model_registry=model_registry_raw,
+        model_versions=model_registry_raw,
     )

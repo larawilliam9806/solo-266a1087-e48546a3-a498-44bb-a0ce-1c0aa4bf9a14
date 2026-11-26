@@ -8,6 +8,7 @@ its own.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,12 @@ logger = logging.getLogger("anomaly_batcher.engine")
 
 
 class ModelLoadError(RuntimeError):
+    pass
+
+
+class ModelTrialError(RuntimeError):
+    """Raised when a candidate model fails its pre-activation trial run."""
+
     pass
 
 
@@ -85,8 +92,8 @@ class OnnxAnomalyEngine:
     # ------------------------------------------------------------------
     # Runs inside a worker thread.  Must not touch asyncio / loop state.
     # ------------------------------------------------------------------
-    def infer(self, rows: list[np.ndarray]) -> list[dict[str, float]]:
-        if self.inference_delay_ms > 0:
+    def infer(self, rows: list[np.ndarray], *, skip_delay: bool = False) -> list[dict[str, float]]:
+        if self.inference_delay_ms > 0 and not skip_delay:
             time.sleep(self.inference_delay_ms / 1000.0)
 
         batch_size = len(rows)
@@ -162,3 +169,65 @@ class OnnxAnomalyEngine:
 
     def infer_single(self, values: np.ndarray) -> dict[str, float]:
         return self.infer([values])[0]
+
+    def close(self) -> None:
+        """Release the underlying ONNX Runtime session as soon as possible."""
+        session = getattr(self, "session", None)
+        self.session = None
+        if session is not None:
+            try:
+                del session
+            except Exception:  # pragma: no cover
+                pass
+
+    # ------------------------------------------------------------------
+    # Candidate validation: two samples of different lengths.  Every score
+    # must be finite and padded-batch scoring must match solo scoring.
+    # Runs entirely in a worker thread and never touches production state.
+    # ------------------------------------------------------------------
+    def trial_run(self) -> dict[str, Any]:
+        trial_rows = [
+            np.array([0.6, -1.4, 2.1, 0.25], dtype=np.float32),
+            np.array(
+                [1.5, 0.0, -0.75, 3.0, 0.25, -1.125, 0.7, 2.0, -0.25, 0.125, 1.1, -2.25],
+                dtype=np.float32,
+            ),
+        ]
+        lengths = [int(r.shape[0]) for r in trial_rows]
+
+        solo_results = [self.infer([row], skip_delay=True)[0] for row in trial_rows]
+        batch_results = self.infer(list(trial_rows), skip_delay=True)
+
+        solo_scores = [float(r["score"]) for r in solo_results]
+        batch_scores = [float(r["score"]) for r in batch_results]
+
+        for label, scores in (("solo", solo_scores), ("batched", batch_scores)):
+            for i, score in enumerate(scores):
+                if not math.isfinite(score):
+                    raise ModelTrialError(
+                        f"trial {label} score for sample {i} (length {lengths[i]}) "
+                        f"is not finite: {score!r}"
+                    )
+
+        max_abs_diff = 0.0
+        for i, (a, b) in enumerate(zip(solo_scores, batch_scores)):
+            diff = abs(a - b)
+            max_abs_diff = max(max_abs_diff, diff)
+            tolerance = 1e-6 * max(1.0, abs(a), abs(b))
+            if diff > tolerance:
+                raise ModelTrialError(
+                    f"trial batch/solo mismatch for sample {i} "
+                    f"(length {lengths[i]}): batched={b!r} solo={a!r} diff={diff:.3g}"
+                )
+
+        return {
+            "passed": True,
+            "samples": len(trial_rows),
+            "lengths": lengths,
+            "solo_scores": solo_scores,
+            "scores": batch_scores,
+            "batch_scores": batch_scores,
+            "max_abs_diff": max_abs_diff,
+            "all_finite": True,
+            "batch_matches_solo": True,
+        }

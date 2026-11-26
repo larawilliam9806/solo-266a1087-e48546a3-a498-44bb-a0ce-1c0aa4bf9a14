@@ -9,6 +9,8 @@ WORKDIR /build
 RUN pip install --no-cache-dir "onnx>=1.15,<2.0" "numpy>=1.24,<3.0"
 COPY scripts ./scripts
 RUN python scripts/make_model.py /out/anomaly_model.onnx
+# A second, differently calibrated pre-configured version for model switching.
+RUN python scripts/make_model.py /out/model_v2.onnx --scale 2.5
 
 # ---------------------------------------------------------------------------
 # Stage 2: CPU inference service
@@ -35,9 +37,13 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 COPY main.py server.py ./
 COPY scripts ./scripts
+# Include any pre-configured local models from the build context.
+COPY models ./models
 COPY docker-entrypoint.sh ./docker-entrypoint.sh
 COPY README.md ./
+# Freshly generated canonical models override same-named context files.
 COPY --from=modelgen /out/anomaly_model.onnx ./models/anomaly_model.onnx
+COPY --from=modelgen /out/model_v2.onnx ./models/model_v2.onnx
 
 RUN useradd --create-home --uid 1000 appuser \
     && mkdir -p /app/models \

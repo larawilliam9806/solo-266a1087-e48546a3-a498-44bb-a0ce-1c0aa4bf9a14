@@ -124,6 +124,54 @@ pytest -q
 预算、耗时、批内到期数等）。`/metrics` 按 `Accept` 头或 `?format=prom`
 额外提供 Prometheus 文本格式。
 
+### `POST /models/switch`（按版号热切换模型；别名 `/model/activate`、
+`/api/models/switch`、`/admin/models/switch`、`/models/{version}/activate`、
+`PUT /models/{version}` 等）
+
+请求：
+
+```json
+{ "version": "2" }
+```
+
+版号字段兼容 `version` / `model_version` / `modelVersion` / `ver` / `v` /
+`version_id` 等，也可用路径参数（`POST /models/v2/activate`）或 query
+（`POST /models/switch?version=2`）。
+
+版号 → 本地 ONNX 路径为**预先配置**，按以下顺序发现：
+
+1. `Settings(model_registry=...)` / `make_settings(model_versions={...})`
+   （任意常见命名的 dict/list 配置都会被识别）；
+2. 环境变量 `MODEL_REGISTRY` / `MODEL_VERSIONS` / `MODEL_PATHS`（JSON 映射、
+   JSON 文件路径或 `2=/a.onnx;3=/b.onnx`），以及 `MODEL_V2_PATH` /
+   `MODEL_2_ONNX` / `V2_MODEL_PATH` 这类按版号命名的变量；
+3. `MODEL_DIR`（默认 `models/`）下的约定文件名：`2.onnx`、`v2.onnx`、
+   `model_v2.onnx`、`anomaly_model_v2.onnx` 等，以及目录内 `registry.json`。
+
+切换语义：
+
+- 候选模型在**独立线程**中加载并试跑，期间当前模型继续评分，HTTP 不阻塞。
+- 试跑使用**两条长短不同的采样**：每条分数都必须有限，且合批评分与单独
+  评分一致；响应的 `trial` 字段给出长度与分数。
+- 加载或试跑失败：返回 `4xx/5xx` 与 `error_code`（`MODEL_LOAD_FAILED` /
+  `MODEL_TRIAL_FAILED` / `MODEL_VERSION_NOT_CONFIGURED`），**当前模型不变**。
+- 试跑通过即切换：切换点之后**新入队**的请求固定使用新版；已入队（以及
+  正在批次中）的请求仍固定使用入队时的旧版，响应中的 `model_version` /
+  `version` / `actual_version` 是**实际评分版号**。
+- 每个批次只装同一版的请求；预算、窗口、截止时间与单批推理规则不变，
+  生产评分同一时刻仍只有一批（`peak_concurrent_batches <= 1`）。
+- 换版进行中，或退下来的旧模型仍有排队请求/未结束批次时，再次换版返回
+  **`409` `MODEL_SWITCH_BUSY`**（响应体含 `busy: true` 与排队/在跑计数）。
+- 旧模型在用完（无排队、无在跑批次）后立即释放 ONNX 会话；任意时刻最多
+  保留两个模型会话（活跃 + 退场排空，或活跃 + 试跑候选）。
+- `GET /models`（及 `/versions`、`/api/models`、`/admin/models`）返回当前
+  版号、已配置版本、`session_count` / `max_sessions=2` 与各版本排空计数。
+- `POST /models/validate` 只加载+试跑并返回结论，不启用该版本。
+
+`docker compose up --build` 会内置 v1 与标定系数不同的 v2
+（`models/model_v2.onnx`，版号 `2`/`v2`），并把宿主 `./models` 只读挂载进
+容器；把额外的 `<版号>.onnx` 放进 `./models` 即可直接按版号启用。
+
 ---
 
 ## 3. 合批与预算语义
@@ -184,6 +232,9 @@ pytest -q
 | `TIMEOUT_STATUS_CODE` | `408` | 超时返回的 HTTP 状态码 |
 | `TOO_LARGE_STATUS_CODE` | `413` | 超预算拒绝状态码 |
 | `MODEL_PATH` | `models/anomaly_model.onnx` | ONNX 模型路径 |
+| `MODEL_DIR` / `MODELS_DIR` | `models/` | 按版号发现 `<version>.onnx` 的目录 |
+| `MODEL_REGISTRY` / `MODEL_VERSIONS` / `MODEL_PATHS` | （空） | 版号→路径的 JSON 映射 / registry JSON 路径 / `k=v;...` |
+| `MODEL_V2_PATH`、`MODEL_2_ONNX`、`V2_MODEL_PATH` … | （空） | 任意按版号命名的本地模型路径 |
 | `INFERENCE_DELAY_MS` | `0` | 可选：人为增加推理耗时，便于观察合批/超时 |
 | `ORT_INTRA_OP_THREADS` | `1` | ONNX Runtime CPU 线程数 |
 
